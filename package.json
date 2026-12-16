@@ -1,7 +1,10 @@
 {
-  "name": "khgt-nextjs",
+  "name": "khgt-muhammadiyah",
   "version": "1.0.0",
   "private": true,
+  "engines": {
+    "node": "20.x"
+  },
   "scripts": {
     "dev": "next dev",
     "build": "next build",
@@ -15,10 +18,5 @@
   "devDependencies": {
     "postcss": "^8.4.47",
     "tailwindcss": "^3.4.14"
-  },
-  {
-    "regions": [
-      "sin1"
-    ]
   }
 }
