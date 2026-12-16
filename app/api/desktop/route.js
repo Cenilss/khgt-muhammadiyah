@@ -1,123 +1,132 @@
 import { NextResponse } from 'next/server';
+import https from 'node:https';
 
-const BASE_URL = (process.env.KHGT_API_BASE || 'https://api-khgt.muhammadiyah.or.id').replace(/\/$/, '');
+const RAW_BASE = (process.env.KHGT_API_BASE || 'https://api-khgt.muhammadiyah.or.id').trim();
+const BASE_URL = RAW_BASE.replace(/^["']|["']$/g, '').replace(/\/$/, '');
 
-function extractPrayerObject(raw) {
-  if (!raw) return {};
-  const candidates = [
-    raw?.data?.schedules?.[0]?.times,
-    raw?.data?.schedules?.[0]?.schedule,
-    raw?.data?.schedules?.[0],
-    raw?.data?.schedule,
-    raw?.data?.times,
-    raw?.data?.[0],
-    raw?.data,
-    raw,
-  ];
-  for (const c of candidates) {
-    if (c && typeof c === 'object' && (c.subuh || c.fajr || c.dzuhur || c.dhuhr)) {
-      const clean = (v) => (typeof v === 'string' ? v.slice(0, 5) : '--:--');
-      return {
-        imsak: clean(c.imsak),
-        subuh: clean(c.subuh || c.fajr),
-        terbit: clean(c.terbit || c.sunrise || c.syuruq),
-        dhuha: clean(c.dhuha || c.duha),
-        dzuhur: clean(c.dzuhur || c.dhuhr || c.zuhur),
-        ashar: clean(c.ashar || c.asr),
-        maghrib: clean(c.maghrib),
-        isya: clean(c.isya || c.isha),
-      };
+function requestUpstream(targetUrl, { method = 'GET', body = null, rejectUnauthorized = true } = {}) {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(targetUrl);
+    const payload = body ? JSON.stringify(body) : null;
+
+    const req = https.request(
+      {
+        hostname: parsed.hostname,
+        port: parsed.port || 443,
+        path: parsed.pathname + parsed.search,
+        method,
+        rejectUnauthorized,
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+          ...(payload
+            ? {
+                'Content-Type': 'application/json',
+                'Content-Length': Buffer.byteLength(payload),
+              }
+            : {}),
+        },
+      },
+      (res) => {
+        let raw = '';
+        res.on('data', (chunk) => {
+          raw += chunk;
+        });
+        res.on('end', () => {
+          try {
+            resolve({ status: res.statusCode || 200, data: JSON.parse(raw) });
+          } catch {
+            resolve({ status: res.statusCode || 502, data: { success: false, raw } });
+          }
+        });
+      }
+    );
+
+    req.setTimeout(10000, () => {
+      req.destroy(new Error('Upstream timeout (10s)'));
+    });
+
+    req.on('error', reject);
+    if (payload) req.write(payload);
+    req.end();
+  });
+}
+
+async function fetchWithTlsFallback(targetUrl, options) {
+  try {
+    return await requestUpstream(targetUrl, { ...options, rejectUnauthorized: true });
+  } catch (err) {
+    // Fallback otomatis jika server tujuan memiliki intermediate SSL certificate yang tidak lengkap
+    if (
+      err?.code === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' ||
+      err?.code === 'CERT_HAS_EXPIRED' ||
+      err?.code === 'SELF_SIGNED_CERT_IN_CHAIN'
+    ) {
+      return await requestUpstream(targetUrl, { ...options, rejectUnauthorized: false });
     }
+    throw err;
   }
-  return {};
 }
 
 export async function GET(request) {
   const { searchParams } = new URL(request.url);
+  const endpoint = searchParams.get('endpoint');
 
-  const lat = parseFloat(searchParams.get('lat')) || -7.7956;
-  const lon = parseFloat(searchParams.get('lon') || searchParams.get('lng')) || 110.3695;
+  if (!endpoint) {
+    return NextResponse.json({ success: false, message: 'Parameter endpoint wajib diisi' }, { status: 400 });
+  }
 
-  const nowWIB = new Date(Date.now() + 7 * 3600 * 1000);
-  const dateStr = searchParams.get('date') || nowWIB.toISOString().split('T')[0];
+  const forwardParams = new URLSearchParams();
+  searchParams.forEach((value, key) => {
+    if (key !== 'endpoint') {
+      forwardParams.append(key, value);
+    }
+  });
 
-  const [yearStr, monthStr, dayStr] = dateStr.split('-');
-  const year = parseInt(yearStr, 10);
-  const month = parseInt(monthStr, 10) - 1;
-  const day = parseInt(dayStr, 10);
+  const qs = forwardParams.toString();
+  const targetUrl = `${BASE_URL}${endpoint}${qs ? `?${qs}` : ''}`;
 
   try {
-    const [todayRes, schedulesGetRes, yearRes, prevYearRes] = await Promise.all([
-      fetch(`${BASE_URL}/api/calendar/today?date=${dateStr}`).then((r) => r.json()),
-      fetch(
-        `${BASE_URL}/api/schedules?lat=${lat}&lng=${lon}&start_date=${dateStr}&end_date=${dateStr}`,
-        { headers: { Accept: 'application/json' } }
-      )
-        .then((r) => r.json())
-        .catch(() => null),
-      fetch(`${BASE_URL}/api/calendar/${year}?type=masehi`).then((r) => r.json()),
-      month === 0
-        ? fetch(`${BASE_URL}/api/calendar/${year - 1}?type=masehi`).then((r) => r.json())
-        : Promise.resolve(null),
-    ]);
-
-    let times = extractPrayerObject(schedulesGetRes);
-    let metaSource = schedulesGetRes?.data || {};
-
-    if (!times.subuh || times.subuh === '--:--') {
-      const postRes = await fetch(`${BASE_URL}/api/sholat/schedule`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify({ lat, lng: lon, latitude: lat, longitude: lon, date: dateStr, mode: 'daily' }),
-      })
-        .then((r) => r.json())
-        .catch(() => null);
-      times = extractPrayerObject(postRes);
-      if (postRes?.data) metaSource = postRes.data;
-    }
-
-    let pasaran = '-';
-    const combinedMonths = [
-      ...(Array.isArray(prevYearRes?.data) ? prevYearRes.data : []),
-      ...(Array.isArray(yearRes?.data) ? yearRes.data : []),
-    ];
-
-    for (const m of combinedMonths) {
-      const found = m.days?.find(
-        (d) => d && d.gregorian_date === day && d.gregorian_month === month && d.gregorian_year === year
-      );
-      if (found?.pasaran) {
-        pasaran = found.pasaran;
-        break;
-      }
-    }
-
-    const today = todayRes?.data || {};
-
+    const { status, data } = await fetchWithTlsFallback(targetUrl, { method: 'GET' });
+    return NextResponse.json(data, { status });
+  } catch (error) {
     return NextResponse.json(
       {
-        date: dateStr,
-        masehi: today.masehi_formatted || dateStr,
-        hijriah: today.hijri_formatted || '-',
-        pasaran,
-        timezone: metaSource?.timezone ?? 7,
-        elevation: metaSource?.elevation ?? 0,
-        imsak: times.imsak || '--:--',
-        subuh: times.subuh || '--:--',
-        terbit: times.terbit || '--:--',
-        dhuha: times.dhuha || '--:--',
-        dzuhur: times.dzuhur || '--:--',
-        ashar: times.ashar || '--:--',
-        maghrib: times.maghrib || '--:--',
-        isya: times.isya || '--:--',
+        success: false,
+        message: 'Gagal menghubungi API KHGT',
+        error: error.message,
+        code: error.code || error?.cause?.code || null,
+        target: targetUrl,
       },
-      {
-        headers: {
-          'Cache-Control': 's-maxage=1800, stale-while-revalidate=3600',
-        },
-      }
+      { status: 500 }
     );
+  }
+}
+
+export async function POST(request) {
+  const { searchParams } = new URL(request.url);
+  const endpoint = searchParams.get('endpoint');
+
+  if (!endpoint) {
+    return NextResponse.json({ success: false, message: 'Parameter endpoint wajib diisi' }, { status: 400 });
+  }
+
+  const targetUrl = `${BASE_URL}${endpoint}`;
+
+  try {
+    const body = await request.json();
+    const { status, data } = await fetchWithTlsFallback(targetUrl, { method: 'POST', body });
+    return NextResponse.json(data, { status });
   } catch (error) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+    return NextResponse.json(
+      {
+        success: false,
+        message: 'Gagal menghubungi API KHGT',
+        error: error.message,
+        code: error.code || error?.cause?.code || null,
+        target: targetUrl,
+      },
+      { status: 500 }
+    );
   }
 }
